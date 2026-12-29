@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>列車連結 物理シミュレーター (勾配・ブレーキ)</title>
+<style>
+  body { font-family: sans-serif; text-align: center; background: #181c22; color: #eee; }
+  canvas { background: #222831; border: 2px solid #4ecca3; margin-top: 10px; }
+  .controls { margin: 8px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; align-items: center; }
+  button { padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  .hud { margin-top: 6px; font-size: 14px; color: #ffd369; }
+  .warn { color: #ff6b6b; font-weight: bold; }
+</style>
+</head>
+<body>
+  <h2>列車連結シミュレーター (勾配・ブレーキ・過走)</h2>
+  <div class="controls">
+    <label>勾配: <input id="grade" type="range" min="-8" max="8" step="0.5" value="3"> <span id="gradeVal">+3.0°</span></label>
+    <label>ブレーキ: <input id="brake" type="range" min="0" max="1" step="0.05" value="0.2"> <span id="brakeVal">20%</span></label>
+    <button onclick="spawnTailCar('客車', 1.4, '#3498db', -80)">後方から客車を流す</button>
+    <button onclick="resetSim()">リセット</button>
+  </div>
+  <div class="hud" id="hud">状態: 待機中</div>
+  <canvas id="canvas" width="900" height="260"></canvas>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const gradeInput = document.getElementById('grade');
+const brakeInput = document.getElementById('brake');
+const hud = document.getElementById('hud');
+
+const CAR_W = 84;
+const CAR_H = 42;
+const REST_GAP = 16;
+const SPRING_K = 420;
+const DAMPING = 28;
+const GRAVITY = 9.8 * 25; // 画面スケール合わせた重力加速度
+const STOP_LINE_X = 460;
+
+let cars = [];
+let overrun = false;
+
+function resetSim() {
+  cars = [
+    { id: '先頭車', mass: 3.0, brakeMax: 950, x: 260, v: 90, color: '#e74c3c', coupledToNext: true },
+    { id: '客車1', mass: 1.5, brakeMax: 450, x: 260 + CAR_W + REST_GAP, v: 90, color: '#3498db', coupledToNext: false }
+  ];
+  overrun = false;
+}
+resetSim();
+
+function spawnTailCar(id, mass, color, vx) {
+  const last = cars[cars.length - 1];
+  cars.push({
+    id, mass, brakeMax: 450,
+    x: Math.max(last.x + CAR_W + 140, canvas.width - 100),
+    v: vx, color, coupledToNext: false
+  });
+}
+
+function stepPhysics(dt) {
+  const deg = parseFloat(gradeInput.value);
+  const rad = (deg * Math.PI) / 180;
+  const brakeRatio = parseFloat(brakeInput.value);
+  gradeInput.nextElementSibling.textContent = `${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°`;
+  brakeInput.nextElementSibling.textContent = `${Math.round(brakeRatio * 100)}%`;
+
+  const subSteps = 8;
+  const h = dt / subSteps;
+
+  for (let s = 0; s < subSteps; s++) {
+    const forces = new Array(cars.length).fill(0);
+    const gradeForcePerMass = -GRAVITY * Math.sin(rad); // +角度で左(後ろ)へ引く
+
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      // 1. 勾配の重力成分
+      forces[i] += c.mass * gradeForcePerMass;
+      // 2. 転がり抵抗
+      forces[i] -= c.v * 0.35 * c.mass;
+    }
+
+    // 3. バネ連結器 & 衝突
+    for (let i = 0; i < cars.length - 1; i++) {
+      const a = cars[i];
+      const b = cars[i + 1];
+      const dist = b.x - a.x;
+      const relV = b.v - a.v;
+
+      if (a.coupledToNext) {
+        const f = SPRING_K * (dist - (CAR_W + REST_GAP)) + DAMPING * relV;
+        forces[i] += f;
+        forces[i + 1] -= f;
+      } else if (dist < CAR_W) {
+        const overlap = CAR_W - dist;
+        const f = Math.max(0, SPRING_K * 2.4 * overlap - DAMPING * 1.4 * relV);
+        forces[i] -= f;
+        forces[i + 1] += f;
+        if (Math.abs(relV) <= 140) a.coupledToNext = true;
+      }
+    }
+
+    // 4. ブレーキ力（移動中のみ逆向き）と積分
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      const brakeForce = c.brakeMax * brakeRatio;
+
+      if (Math.abs(c.v) > 1.5) {
+        forces[i] += -Math.sign(c.v) * brakeForce;
+      } else if (Math.abs(forces[i]) <= brakeForce) {
+        // 静止保持（勾配よりブレーキが勝っていれば停止維持）
+        c.v = 0;
+        forces[i] = 0;
+      }
+
+      c.v += (forces[i] / c.mass) * h;
+      c.x += c.v * h;
+
+      if (c.x < 20) { c.x = 20; c.v = Math.max(0, -c.v * 0.3); }
+      if (c.x + CAR_W > canvas.width - 20) {
+        c.x = canvas.width - CAR_W - 20;
+        c.v = Math.min(0, -c.v * 0.3);
+      }
+    }
+  }
+
+  // 先頭車の停止目標ライン超過で過走判定
+  if (cars[0].x + CAR_W > STOP_LINE_X) overrun = true;
+
+  const coupledCount = cars.filter(c => c.coupledToNext).length;
+  hud.innerHTML = `連結数: ${coupledCount}/${cars.length - 1} | 先頭速度: ${cars[0].v.toFixed(1)} ` +
+    (overrun ? `<span class="warn">| 過走検知!</span>` : `| 停止目標まで: ${(STOP_LINE_X - (cars[0].x + CAR_W)).toFixed(0)}px`);
+}
+
+function draw() {
+  const deg = parseFloat(gradeInput.value);
+  const rad = (deg * Math.PI) / 180;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.save();
+  ctx.translate(canvas.width / 2, 175);
+  ctx.rotate(rad);
+  ctx.translate(-canvas.width / 2, -175);
+
+  // 線路
+  ctx.strokeStyle = '#7f8c8d';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(-200, 185);
+  ctx.lineTo(canvas.width + 200, 185);
+  ctx.stroke();
+
+  // 停止目標ライン（過走基準）
+  ctx.strokeStyle = overrun ? '#ff6b6b' : '#4ecca3';
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath();
+  ctx.moveTo(STOP_LINE_X, 90);
+  ctx.lineTo(STOP_LINE_X, 210);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 連結器
+  for (let i = 0; i < cars.length - 1; i++) {
+    if (!cars[i].coupledToNext) continue;
+    ctx.strokeStyle = '#ffd369';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(cars[i].x + CAR_W, 158);
+    ctx.lineTo(cars[i + 1].x, 158);
+    ctx.stroke();
+  }
+
+  // 車両
+  for (const c of cars) {
+    ctx.fillStyle = c.color;
+    ctx.fillRect(c.x, 175 - CAR_H, CAR_W, CAR_H);
+    ctx.fillStyle = '#fff';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(`${c.id} v=${c.v.toFixed(0)}`, c.x + 6, 152);
+  }
+  ctx.restore();
+}
+
+let prev = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  stepPhysics(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
